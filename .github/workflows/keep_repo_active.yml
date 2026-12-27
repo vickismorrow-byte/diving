@@ -1,0 +1,43 @@
+name: Keep Repository Active
+
+on:
+  schedule:
+    # Every Sunday at 12:17 UTC
+    - cron: "17 12 * * 0"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keep-active:
+    name: Weekly Repository Activity
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Update activity timestamp
+        run: |
+          mkdir -p .github
+
+          echo "Last automatic activity: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > .github/last_activity.txt
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add .github/last_activity.txt
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: weekly repository activity"
+            git push
+            echo "Repository activity updated successfully."
+          fi
