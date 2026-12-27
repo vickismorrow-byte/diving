@@ -2,20 +2,26 @@ name: Wake Streamlit App
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # every 30 minutes
-  workflow_dispatch:         # allow manual trigger
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   wake:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
+          cache: pip
 
       - name: Install dependencies
         run: |
@@ -23,4 +29,5 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Selenium script
-        run: python keep_st_awake.py
+        run: |
+          python keep_st_awake.py
