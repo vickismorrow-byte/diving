@@ -1,57 +1,186 @@
+import os
+import sys
+import time
+
 from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.chrome import ChromeDriverManager
-from selenium.common.exceptions import TimeoutException
-import os
+from selenium.common.exceptions import (
+    TimeoutException,
+    WebDriverException,
+)
 
-# Streamlit app URL from environment variable (or default)
-STREAMLIT_URL = "https://huskie-analytics.streamlit.app/"
+# Configuration
+STREAMLIT_URL = os.getenv(
+    "STREAMLIT_URL",
+    "https://huskie-analytics.streamlit.app/"
+)
+
+WAKE_TIMEOUT = 180
+ACTIVE_SECONDS = 60
+CHECK_INTERVAL = 5
+
+WAKE_BUTTON = (
+    By.XPATH,
+    "//button[contains(., 'Yes, get this app back up')]"
+)
+
+APP_CONTAINER = (
+    By.CSS_SELECTOR,
+    '[data-testid="stAppViewContainer"]'
+)
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def wake_button_visible(driver):
+    """Return the visible wake-up button, if present."""
+    buttons = driver.find_elements(*WAKE_BUTTON)
+
+    for button in buttons:
+        if button.is_displayed():
+            return button
+
+    return None
+
+
+def app_is_ready(driver):
+    """
+    Check whether Streamlit's application container is visible
+    and the wake-up button is absent.
+    """
+    if wake_button_visible(driver):
+        return False
+
+    containers = driver.find_elements(*APP_CONTAINER)
+
+    return any(
+        container.is_displayed()
+        for container in containers
+    )
+
+
+def save_failure_screenshot(driver):
+    """Save a screenshot for GitHub Actions debugging."""
+    try:
+        driver.save_screenshot("streamlit_failure.png")
+        log("Failure screenshot saved.")
+    except Exception as error:
+        log(f"Could not save screenshot: {error}")
+
 
 def main():
     options = Options()
-    options.add_argument('--headless=new')
-    options.add_argument('--no-sandbox')
-    options.add_argument('--disable-dev-shm-usage')
-    options.add_argument('--disable-gpu')
-    options.add_argument('--window-size=1920,1080')
 
-    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1920,1080")
+
+    driver = None
 
     try:
+        log("Starting Streamlit wake-up automation...")
+
+        driver = webdriver.Chrome(options=options)
+
+        driver.set_page_load_timeout(60)
+
+        log(f"Opening: {STREAMLIT_URL}")
+
         driver.get(STREAMLIT_URL)
-        print(f"Opened {STREAMLIT_URL}")
 
-        wait = WebDriverWait(driver, 15)
-        try:
-            # Look for the wake-up button
-            button = wait.until(
-                EC.element_to_be_clickable((By.XPATH, "//button[contains(text(),'Yes, get this app back up')]"))
-            )
-            print("Wake-up button found. Clicking...")
+        log("Page opened successfully.")
+
+        # Check initial application state
+        button = wake_button_visible(driver)
+
+        if button:
+            log("Wake-up button detected.")
             button.click()
+            log("Wake-up button clicked.")
+        else:
+            log("No wake-up button initially detected.")
 
-            # After clicking, check if it disappears
-            try:
-                wait.until(EC.invisibility_of_element_located((By.XPATH, "//button[contains(text(),'Yes, get this app back up')]")))
-                print("Button clicked and disappeared ✅ (app should be waking up)")
-            except TimeoutException:
-                print("Button was clicked but did NOT disappear ❌ (possible failure)")
-                exit(1)
+        # Wait for the application to load
+        log(
+            f"Waiting up to {WAKE_TIMEOUT} seconds "
+            "for Streamlit to become ready..."
+        )
 
-        except TimeoutException:
-            # No button at all → app is assumed to be awake
-            print("No wake-up button found. Assuming app is already awake ✅")
+        deadline = time.monotonic() + WAKE_TIMEOUT
 
-    except Exception as e:
-        print(f"Unexpected error: {e}")
-        exit(1)
+        ready = False
+        last_click = time.monotonic()
+
+        while time.monotonic() < deadline:
+
+            if app_is_ready(driver):
+                ready = True
+                break
+
+            button = wake_button_visible(driver)
+
+            if button:
+                if time.monotonic() - last_click >= 15:
+                    log("Wake-up button still visible. Retrying...")
+
+                    try:
+                        button.click()
+                        log("Wake-up button clicked again.")
+                        last_click = time.monotonic()
+
+                    except WebDriverException as error:
+                        log(f"Retry click failed: {error}")
+
+            time.sleep(CHECK_INTERVAL)
+
+        if not ready:
+            log("ERROR: Streamlit did not become ready.")
+
+            save_failure_screenshot(driver)
+
+            return 1
+
+        log("SUCCESS: Streamlit application container detected.")
+
+        # Keep the browser session open
+        log(
+            f"Keeping browser session active "
+            f"for {ACTIVE_SECONDS} seconds..."
+        )
+
+        time.sleep(ACTIVE_SECONDS)
+
+        # Verify application is still visible
+        if not app_is_ready(driver):
+            log("ERROR: Streamlit is no longer showing as ready.")
+
+            save_failure_screenshot(driver)
+
+            return 1
+
+        log("SUCCESS: Streamlit remained loaded during this session.")
+
+        return 0
+
+    except Exception as error:
+        log(f"ERROR: {type(error).__name__}: {error}")
+
+        if driver:
+            save_failure_screenshot(driver)
+
+        return 1
+
     finally:
-        driver.quit()
-        print("Script finished.")
+        if driver:
+            driver.quit()
+
+        log("Script finished.")
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
