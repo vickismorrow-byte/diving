@@ -99,6 +99,8 @@ def render_add_results_page(supabase):
         selected_meet = st.selectbox(
             "Meet",
             meets,
+            index=None,
+            placeholder="Select Meet",
             key="selected_meet"
         )
 
