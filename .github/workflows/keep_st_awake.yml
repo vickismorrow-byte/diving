@@ -3,6 +3,7 @@ name: Wake Streamlit App
 on:
   schedule:
     - cron: "7,37 * * * *"
+
   workflow_dispatch:
 
 permissions:
@@ -10,7 +11,10 @@ permissions:
 
 jobs:
   wake:
+    name: Wake Streamlit Application
+
     runs-on: ubuntu-latest
+
     timeout-minutes: 10
 
     steps:
@@ -29,5 +33,15 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Selenium script
+        env:
+          STREAMLIT_URL: https://huskie-analytics.streamlit.app/
         run: |
           python keep_st_awake.py
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamlit-failure
+          path: streamlit_failure.png
+          if-no-files-found: ignore
