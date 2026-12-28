@@ -2,8 +2,8 @@ import os
 import sys
 import time
 import json
-from datetime import datetime, timezone
 from pathlib import Path
+from datetime import datetime, timezone
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -26,54 +26,65 @@ STREAMLIT_URL = os.getenv(
 WAKE_TIMEOUT = 360
 ACTIVE_SECONDS = 120
 CHECK_INTERVAL = 5
-REFRESH_INTERVAL = 45
+
+# Allow Streamlit's session to initialize before refreshing.
+INITIAL_NO_REFRESH_SECONDS = 120
+REFRESH_INTERVAL = 90
 
 DIAGNOSTICS_DIR = Path("streamlit_diagnostics")
 
-WAKE_PHRASES = [
+WAKE_PHRASES = (
     "yes, get this app back up",
     "get this app back up",
     "wake up",
     "wake this app",
     "wake the app",
-    "yes, wake",
-]
+    "get back up",
+)
 
-APP_SELECTORS = [
+APP_SELECTORS = (
     '[data-testid="stAppViewContainer"]',
-    '[data-testid="stApp"]',
-    '.stApp',
     '[data-testid="stMain"]',
     '[data-testid="stMainBlockContainer"]',
-]
+    ".stApp",
+)
 
-CONTENT_SELECTORS = [
+CONTENT_SELECTORS = (
     '[data-testid="stMarkdownContainer"]',
     '[data-testid="stMetric"]',
     '[data-testid="stDataFrame"]',
     '[data-testid="stTable"]',
     '[data-testid="stPlotlyChart"]',
     '[data-testid="stButton"]',
-    '[data-testid="stSidebar"]',
-    'h1',
-    'h2',
-    'h3',
-]
+    '[data-testid="stSelectbox"]',
+    '[data-testid="stTabs"]',
+    "main h1",
+    "main h2",
+    "main h3",
+)
 
-ERROR_PHRASES = [
-    "this app has gone to sleep",
-    "this app is sleeping",
-    "this app is asleep",
-    "this app is not running",
-    "app is not running",
+AUTH_PATHS = (
+    "/-/login",
+    "/-/auth/",
+    "/auth/app",
+)
+
+LOADING_PHRASES = (
+    "please wait",
+    "loading your app",
+    "your app is loading",
+    "connecting to your app",
+    "preparing your app",
+)
+
+ERROR_PHRASES = (
     "application error",
     "error running app",
     "this app does not exist",
-    "this app is private",
     "you do not have access",
     "you don't have access",
     "404: not found",
-]
+)
 
 # ============================================================
 # LOGGING
@@ -91,35 +102,51 @@ def log(message):
 # BROWSER HELPERS
 # ============================================================
 
-def get_page_text(driver):
-    try:
-        return driver.find_element(
-            By.TAG_NAME, "body"
-        ).text.lower()
-    except WebDriverException:
-        return ""
-
-
-def get_page_title(driver):
-    try:
-        return driver.title
-    except WebDriverException:
-        return ""
-
-
-def get_current_url(driver):
+def current_url(driver):
     try:
         return driver.current_url
     except WebDriverException:
         return ""
 
 
-def find_wake_button(driver):
-    """
-    Find a visible Streamlit wake-up button using
-    multiple possible button labels.
-    """
+def page_title(driver):
+    try:
+        return driver.title
+    except WebDriverException:
+        return ""
 
+
+def visible_text(driver):
+    try:
+        return driver.find_element(
+            By.TAG_NAME, "body"
+        ).text.strip()
+    except WebDriverException:
+        return ""
+
+
+def visible_elements(driver, selector):
+    try:
+        return [
+            element
+            for element in driver.find_elements(
+                By.CSS_SELECTOR,
+                selector
+            )
+            if element.is_displayed()
+        ]
+    except (
+        WebDriverException,
+        StaleElementReferenceException,
+    ):
+        return []
+
+
+# ============================================================
+# WAKE-UP BUTTON
+# ============================================================
+
+def find_wake_button(driver):
     try:
         buttons = driver.find_elements(
             By.CSS_SELECTOR,
@@ -133,8 +160,8 @@ def find_wake_button(driver):
 
                 text = (
                     button.text
-                    or button.get_attribute("value")
                     or button.get_attribute("aria-label")
+                    or button.get_attribute("value")
                     or ""
                 ).strip().lower()
 
@@ -147,20 +174,16 @@ def find_wake_button(driver):
             except StaleElementReferenceException:
                 continue
 
-    except WebDriverException as error:
-        log(f"Button detection warning: {error}")
+    except WebDriverException:
+        pass
 
     return None
 
 
 def click_wake_button(driver):
-    """
-    Click the wake-up button if present.
-    """
-
     button = find_wake_button(driver)
 
-    if not button:
+    if button is None:
         return False
 
     try:
@@ -179,7 +202,7 @@ def click_wake_button(driver):
                 button
             )
 
-        log("Wake-up button clicked successfully.")
+        log("Wake-up button clicked.")
         return True
 
     except WebDriverException as error:
@@ -193,88 +216,79 @@ def click_wake_button(driver):
 
 def get_app_status(driver):
     """
-    Return:
-        ready
-        sleeping
-        loading
-        error
-        unknown
+    Possible results:
 
-    A visible Streamlit container alone is not
-    considered sufficient evidence of readiness.
+    ready
+    sleeping
+    authenticating
+    loading
+    error
+    unknown
+
+    A generic Streamlit page shell is not sufficient
+    to establish readiness.
     """
 
-    page_text = get_page_text(driver)
+    url = current_url(driver).lower()
+    text = visible_text(driver).lower()
 
+    # Authentication redirect detection
+    if any(path in url for path in AUTH_PATHS):
+        return "authenticating"
+
+    # Wake-up page detection
     if find_wake_button(driver):
         return "sleeping"
 
-    if any(
-        phrase in page_text
-        for phrase in ERROR_PHRASES
-    ):
+    # Error page detection
+    if any(phrase in text for phrase in ERROR_PHRASES):
         return "error"
 
-    try:
-        app_visible = False
+    # Loading screen detection
+    if any(phrase in text for phrase in LOADING_PHRASES):
+        return "loading"
 
-        for selector in APP_SELECTORS:
-            elements = driver.find_elements(
-                By.CSS_SELECTOR,
+    # Require a Streamlit app container.
+    app_visible = any(
+        visible_elements(driver, selector)
+        for selector in APP_SELECTORS
+    )
+
+    if app_visible:
+
+        # Look for rendered dashboard components.
+        for selector in CONTENT_SELECTORS:
+            elements = visible_elements(
+                driver,
                 selector
             )
 
-            if any(
-                element.is_displayed()
-                for element in elements
-            ):
-                app_visible = True
-                break
-
-        if app_visible:
-            for selector in CONTENT_SELECTORS:
-                elements = driver.find_elements(
-                    By.CSS_SELECTOR,
-                    selector
-                )
-
-                if any(
-                    element.is_displayed()
-                    for element in elements
-                ):
-                    return "ready"
-
-            # Some Streamlit apps render content through
-            # custom components or other elements.
-            #
-            # Require meaningful visible text rather than
-            # accepting an empty Streamlit shell.
-
-            main_elements = driver.find_elements(
-                By.CSS_SELECTOR,
-                '[data-testid="stMain"], main'
-            )
-
-            for element in main_elements:
-                if element.is_displayed():
-                    visible_text = element.text.strip()
-
-                    if len(visible_text) >= 30:
+            for element in elements:
+                try:
+                    if element.text.strip():
                         return "ready"
+                except StaleElementReferenceException:
+                    continue
 
-            return "loading"
+        # Fallback for custom components.
+        main_elements = visible_elements(
+            driver,
+            '[data-testid="stMain"], main'
+        )
 
-        if "streamlit" in get_page_title(driver).lower():
-            return "loading"
+        for element in main_elements:
+            try:
+                if len(element.text.strip()) >= 30:
+                    return "ready"
+            except StaleElementReferenceException:
+                continue
 
-        if not page_text.strip():
-            return "loading"
+        return "loading"
 
-        return "unknown"
+    if "streamlit" in page_title(driver).lower():
+        return "loading"
 
-    except WebDriverException as error:
-        log(f"Status detection warning: {error}")
-        return "unknown"
+    return "unknown"
 
 
 # ============================================================
@@ -282,10 +296,6 @@ def get_app_status(driver):
 # ============================================================
 
 def save_diagnostics(driver, reason):
-    """
-    Save debugging artifacts for GitHub Actions.
-    """
-
     DIAGNOSTICS_DIR.mkdir(
         parents=True,
         exist_ok=True
@@ -295,89 +305,45 @@ def save_diagnostics(driver, reason):
         timezone.utc
     ).strftime("%Y%m%d_%H%M%S")
 
-    screenshot_path = (
-        DIAGNOSTICS_DIR /
-        f"streamlit_failure_{timestamp}.png"
-    )
-
-    html_path = (
-        DIAGNOSTICS_DIR /
-        f"streamlit_failure_{timestamp}.html"
-    )
-
-    info_path = (
-        DIAGNOSTICS_DIR /
-        f"streamlit_failure_{timestamp}.json"
-    )
+    prefix = DIAGNOSTICS_DIR / f"streamlit_{timestamp}"
 
     try:
         driver.save_screenshot(
-            str(screenshot_path)
+            str(prefix) + ".png"
         )
-        log(f"Screenshot saved: {screenshot_path}")
-
+        log("Diagnostic screenshot saved.")
     except Exception as error:
         log(f"Screenshot failed: {error}")
 
     try:
-        html_path.write_text(
+        Path(str(prefix) + ".html").write_text(
             driver.page_source,
             encoding="utf-8"
         )
-        log(f"Page HTML saved: {html_path}")
-
+        log("Diagnostic HTML saved.")
     except Exception as error:
         log(f"HTML capture failed: {error}")
 
     try:
-        information = {
+        info = {
             "timestamp": timestamp,
             "reason": reason,
             "configured_url": STREAMLIT_URL,
-            "current_url": get_current_url(driver),
-            "page_title": get_page_title(driver),
+            "current_url": current_url(driver),
+            "page_title": page_title(driver),
             "status": get_app_status(driver),
-            "visible_text": get_page_text(driver)[:5000],
+            "visible_text": visible_text(driver)[:5000],
         }
 
-        info_path.write_text(
-            json.dumps(
-                information,
-                indent=2
-            ),
+        Path(str(prefix) + ".json").write_text(
+            json.dumps(info, indent=2),
             encoding="utf-8"
         )
 
-        log(f"Diagnostics saved: {info_path}")
+        log("Diagnostic JSON saved.")
 
     except Exception as error:
-        log(f"Diagnostics capture failed: {error}")
-
-
-# ============================================================
-# PAGE REFRESH
-# ============================================================
-
-def refresh_page(driver):
-    try:
-        log("Refreshing Streamlit page...")
-
-        driver.refresh()
-
-        log("Page refreshed successfully.")
-
-        return True
-
-    except TimeoutException:
-        log(
-            "Page refresh timed out. "
-            "Continuing to inspect browser state."
-        )
-        return False
-
-    except WebDriverException as error:
-        log(f"Page refresh failed: {error}")
-        return False
+        log(f"JSON capture failed: {error}")
 
 
 # ============================================================
@@ -385,51 +351,65 @@ def refresh_page(driver):
 # ============================================================
 
 def wait_for_streamlit(driver):
-    """
-    Wait for Streamlit to load, clicking wake-up
-    buttons and refreshing stalled pages.
-    """
+    start = time.monotonic()
+    deadline = start + WAKE_TIMEOUT
+
+    last_refresh = start
+    last_click = 0
+    last_status = None
+    last_url = None
 
     log(
         f"Waiting up to {WAKE_TIMEOUT} seconds "
         "for Streamlit to become ready..."
     )
 
-    deadline = time.monotonic() + WAKE_TIMEOUT
-
-    last_refresh = time.monotonic()
-    last_click = 0
-    last_status = None
-
     while time.monotonic() < deadline:
 
+        now = time.monotonic()
+        elapsed = now - start
+
+        url = current_url(driver)
         status = get_app_status(driver)
+
+        if url != last_url:
+            log(f"Browser URL: {url}")
+            last_url = url
 
         if status != last_status:
             log(f"Streamlit status: {status}")
             last_status = status
 
         if status == "ready":
-            log("SUCCESS: Streamlit application detected.")
+            log("SUCCESS: Streamlit dashboard content detected.")
             return True
 
         if status == "sleeping":
-            now = time.monotonic()
-
             if now - last_click >= 15:
                 if click_wake_button(driver):
-                    last_click = now
+                    last_click = time.monotonic()
 
-        if status == "error":
+        # Avoid interrupting authentication redirects.
+        # Do not refresh during initial session setup.
+        can_refresh = (
+            elapsed >= INITIAL_NO_REFRESH_SECONDS
+            and status not in ("authenticating", "sleeping")
+            and now - last_refresh >= REFRESH_INTERVAL
+        )
+
+        if can_refresh:
             log(
-                "WARNING: Streamlit is displaying "
-                "an error or unavailable page."
+                "Application has not become ready. "
+                "Refreshing stalled page..."
             )
 
-        now = time.monotonic()
+            try:
+                driver.refresh()
+            except TimeoutException:
+                log("Refresh timed out.")
+            except WebDriverException as error:
+                log(f"Refresh warning: {error}")
 
-        if now - last_refresh >= REFRESH_INTERVAL:
-            refresh_page(driver)
             last_refresh = time.monotonic()
 
         remaining = max(
@@ -438,8 +418,8 @@ def wait_for_streamlit(driver):
         )
 
         log(
-            f"Waiting for application. "
-            f"Status={status}, "
+            f"Waiting: status={status}, "
+            f"elapsed={int(elapsed)}s, "
             f"remaining={remaining}s"
         )
 
@@ -451,22 +431,16 @@ def wait_for_streamlit(driver):
         )
 
     log("ERROR: Streamlit did not become ready.")
-
     return False
 
 
 # ============================================================
-# KEEP APPLICATION ACTIVE
+# KEEP SESSION ACTIVE
 # ============================================================
 
 def keep_session_active(driver):
-    """
-    Keep the browser session alive and periodically
-    verify that Streamlit remains available.
-    """
-
     log(
-        f"Keeping browser session active for "
+        f"Keeping Streamlit session active for "
         f"{ACTIVE_SECONDS} seconds..."
     )
 
@@ -476,20 +450,18 @@ def keep_session_active(driver):
 
         status = get_app_status(driver)
 
-        if status == "sleeping":
-            log("Application returned to sleep.")
+        if status == "ready":
+            log("Streamlit remains ready.")
 
-            if click_wake_button(driver):
-                time.sleep(CHECK_INTERVAL)
+        elif status == "sleeping":
+            log("Streamlit returned to sleep.")
+            click_wake_button(driver)
 
-        elif status == "error":
+        else:
             log(
-                "WARNING: Application displayed "
-                "an error during active session."
+                f"WARNING: Streamlit status "
+                f"during active session: {status}"
             )
-
-        elif status == "ready":
-            log("Application remains active.")
 
         time.sleep(
             min(
@@ -501,17 +473,13 @@ def keep_session_active(driver):
     final_status = get_app_status(driver)
 
     if final_status == "ready":
-        log(
-            "SUCCESS: Streamlit remained loaded "
-            "during the active session."
-        )
+        log("SUCCESS: Streamlit remained active.")
         return True
 
     log(
-        "ERROR: Application was not ready "
-        f"at final verification. Status={final_status}"
+        f"ERROR: Final Streamlit status: "
+        f"{final_status}"
     )
-
     return False
 
 
@@ -520,7 +488,6 @@ def keep_session_active(driver):
 # ============================================================
 
 def main():
-
     options = Options()
 
     options.add_argument("--headless=new")
@@ -544,57 +511,32 @@ def main():
 
         try:
             driver.get(STREAMLIT_URL)
-
         except TimeoutException:
             log(
                 "Initial page load timed out. "
                 "Continuing with browser inspection."
             )
 
-        log(
-            f"Current browser URL: "
-            f"{get_current_url(driver)}"
-        )
-
-        log(
-            f"Page title: "
-            f"{get_page_title(driver)}"
-        )
-
-        # ----------------------------------------------------
-        # INITIAL WAKE-UP CHECK
-        # ----------------------------------------------------
+        log(f"Initial URL: {current_url(driver)}")
+        log(f"Initial title: {page_title(driver)}")
 
         if not click_wake_button(driver):
             log(
                 "No wake-up button initially detected. "
-                "Checking application status..."
+                "Waiting for session initialization."
             )
 
-        # ----------------------------------------------------
-        # WAIT FOR APPLICATION
-        # ----------------------------------------------------
-
-        ready = wait_for_streamlit(driver)
-
-        if not ready:
+        if not wait_for_streamlit(driver):
             save_diagnostics(
                 driver,
-                "Application did not become ready "
-                "within timeout."
+                "Streamlit did not become ready."
             )
             return 1
 
-        # ----------------------------------------------------
-        # KEEP SESSION ACTIVE
-        # ----------------------------------------------------
-
-        active = keep_session_active(driver)
-
-        if not active:
+        if not keep_session_active(driver):
             save_diagnostics(
                 driver,
-                "Application failed final readiness check."
+                "Streamlit failed final readiness check."
             )
             return 1
 
@@ -606,13 +548,11 @@ def main():
         return 0
 
     except Exception as error:
-
         log(
-            f"ERROR: "
-            f"{type(error).__name__}: {error}"
+            f"ERROR: {type(error).__name__}: {error}"
         )
 
-        if driver:
+        if driver is not None:
             save_diagnostics(
                 driver,
                 f"Unexpected exception: {error}"
@@ -621,8 +561,7 @@ def main():
         return 1
 
     finally:
-
-        if driver:
+        if driver is not None:
             try:
                 driver.quit()
             except Exception:
@@ -630,10 +569,6 @@ def main():
 
         log("Script finished.")
 
-
-# ============================================================
-# ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
     sys.exit(main())
