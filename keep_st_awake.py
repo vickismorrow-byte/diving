@@ -12,6 +12,7 @@ from selenium.common.exceptions import (
     WebDriverException,
     TimeoutException,
     StaleElementReferenceException,
+    NoSuchFrameException,
 )
 
 # ============================================================
@@ -27,11 +28,12 @@ WAKE_TIMEOUT = 360
 ACTIVE_SECONDS = 120
 CHECK_INTERVAL = 5
 
-# Allow Streamlit's session to initialize before refreshing.
 INITIAL_NO_REFRESH_SECONDS = 120
 REFRESH_INTERVAL = 90
 
 DIAGNOSTICS_DIR = Path("streamlit_diagnostics")
+
+APP_IFRAME_SELECTOR = 'iframe[title="streamlitApp"]'
 
 WAKE_PHRASES = (
     "yes, get this app back up",
@@ -69,14 +71,6 @@ AUTH_PATHS = (
     "/auth/app",
 )
 
-LOADING_PHRASES = (
-    "please wait",
-    "loading your app",
-    "your app is loading",
-    "connecting to your app",
-    "preparing your app",
-)
-
 ERROR_PHRASES = (
     "application error",
     "error running app",
@@ -93,7 +87,8 @@ ERROR_PHRASES = (
 def log(message):
     timestamp = datetime.now(
         timezone.utc
-    ).strftime("%Y-%m-%d %H:%M:%S UTC")
+    ).strftime("%Y-%m-%d %H:%M:%S UTC"
+    )
 
     print(f"[{timestamp}] {message}", flush=True)
 
@@ -142,11 +137,49 @@ def visible_elements(driver, selector):
         return []
 
 
+def switch_to_outer_page(driver):
+    driver.switch_to.default_content()
+
+
+def switch_to_app_iframe(driver):
+    """
+    Switch Selenium into the actual Streamlit app iframe.
+
+    Returns True if successful.
+    """
+
+    try:
+        switch_to_outer_page(driver)
+
+        iframes = driver.find_elements(
+            By.CSS_SELECTOR,
+            APP_IFRAME_SELECTOR
+        )
+
+        if not iframes:
+            return False
+
+        driver.switch_to.frame(iframes[0])
+        return True
+
+    except (
+        WebDriverException,
+        NoSuchFrameException,
+        StaleElementReferenceException,
+    ):
+        try:
+            switch_to_outer_page(driver)
+        except WebDriverException:
+            pass
+
+        return False
+
+
 # ============================================================
 # WAKE-UP BUTTON
 # ============================================================
 
-def find_wake_button(driver):
+def find_wake_button_in_current_frame(driver):
     try:
         buttons = driver.find_elements(
             By.CSS_SELECTOR,
@@ -181,12 +214,24 @@ def find_wake_button(driver):
 
 
 def click_wake_button(driver):
-    button = find_wake_button(driver)
-
-    if button is None:
-        return False
+    """
+    Search both the outer page and the Streamlit iframe.
+    """
 
     try:
+        switch_to_outer_page(driver)
+
+        button = find_wake_button_in_current_frame(driver)
+
+        if button is None:
+            if switch_to_app_iframe(driver):
+                button = find_wake_button_in_current_frame(
+                    driver
+                )
+
+        if button is None:
+            return False
+
         log("Streamlit wake-up button detected.")
 
         driver.execute_script(
@@ -202,12 +247,18 @@ def click_wake_button(driver):
                 button
             )
 
-        log("Wake-up button clicked.")
+        log("Wake-up button clicked successfully.")
         return True
 
     except WebDriverException as error:
         log(f"Wake-up click failed: {error}")
         return False
+
+    finally:
+        try:
+            switch_to_outer_page(driver)
+        except WebDriverException:
+            pass
 
 
 # ============================================================
@@ -216,47 +267,72 @@ def click_wake_button(driver):
 
 def get_app_status(driver):
     """
+    Detect application status using both the outer page
+    and the embedded Streamlit iframe.
+
     Possible results:
 
-    ready
-    sleeping
-    authenticating
-    loading
-    error
-    unknown
-
-    A generic Streamlit page shell is not sufficient
-    to establish readiness.
+        ready
+        sleeping
+        authenticating
+        loading
+        error
+        unknown
     """
 
-    url = current_url(driver).lower()
-    text = visible_text(driver).lower()
+    try:
+        switch_to_outer_page(driver)
 
-    # Authentication redirect detection
-    if any(path in url for path in AUTH_PATHS):
-        return "authenticating"
+        url = current_url(driver).lower()
+        outer_text = visible_text(driver).lower()
 
-    # Wake-up page detection
-    if find_wake_button(driver):
-        return "sleeping"
+        # Authentication redirect
+        if any(path in url for path in AUTH_PATHS):
+            return "authenticating"
 
-    # Error page detection
-    if any(phrase in text for phrase in ERROR_PHRASES):
-        return "error"
+        # Outer-page wake-up button
+        if find_wake_button_in_current_frame(driver):
+            return "sleeping"
 
-    # Loading screen detection
-    if any(phrase in text for phrase in LOADING_PHRASES):
-        return "loading"
+        # Outer-page errors
+        if any(
+            phrase in outer_text
+            for phrase in ERROR_PHRASES
+        ):
+            return "error"
 
-    # Require a Streamlit app container.
-    app_visible = any(
-        visible_elements(driver, selector)
-        for selector in APP_SELECTORS
-    )
+        # ----------------------------------------------------
+        # ENTER STREAMLIT APPLICATION IFRAME
+        # ----------------------------------------------------
 
-    if app_visible:
+        if not switch_to_app_iframe(driver):
+            return "loading"
 
-        # Look for rendered dashboard components.
+        iframe_text = visible_text(driver).lower()
+
+        # Wake-up button inside iframe
+        if find_wake_button_in_current_frame(driver):
+            return "sleeping"
+
+        # Error inside iframe
+        if any(
+            phrase in iframe_text
+            for phrase in ERROR_PHRASES
+        ):
+            return "error"
+
+        # ----------------------------------------------------
+        # CHECK FOR ACTUAL STREAMLIT CONTENT
+        # ----------------------------------------------------
+
+        app_visible = any(
+            visible_elements(driver, selector)
+            for selector in APP_SELECTORS
+        )
+
+        if not app_visible:
+            return "loading"
+
         for selector in CONTENT_SELECTORS:
             elements = visible_elements(
                 driver,
@@ -270,7 +346,7 @@ def get_app_status(driver):
                 except StaleElementReferenceException:
                     continue
 
-        # Fallback for custom components.
+        # Fallback: meaningful content in the app's main area
         main_elements = visible_elements(
             driver,
             '[data-testid="stMain"], main'
@@ -285,10 +361,15 @@ def get_app_status(driver):
 
         return "loading"
 
-    if "streamlit" in page_title(driver).lower():
-        return "loading"
+    except WebDriverException as error:
+        log(f"Status detection warning: {error}")
+        return "unknown"
 
-    return "unknown"
+    finally:
+        try:
+            switch_to_outer_page(driver)
+        except WebDriverException:
+            pass
 
 
 # ============================================================
@@ -308,42 +389,82 @@ def save_diagnostics(driver, reason):
     prefix = DIAGNOSTICS_DIR / f"streamlit_{timestamp}"
 
     try:
+        switch_to_outer_page(driver)
+
         driver.save_screenshot(
             str(prefix) + ".png"
         )
+
         log("Diagnostic screenshot saved.")
+
     except Exception as error:
         log(f"Screenshot failed: {error}")
 
     try:
-        Path(str(prefix) + ".html").write_text(
+        switch_to_outer_page(driver)
+
+        Path(str(prefix) + "_outer.html").write_text(
             driver.page_source,
             encoding="utf-8"
         )
-        log("Diagnostic HTML saved.")
+
+        log("Outer page HTML saved.")
+
     except Exception as error:
-        log(f"HTML capture failed: {error}")
+        log(f"Outer HTML capture failed: {error}")
 
     try:
-        info = {
+        if switch_to_app_iframe(driver):
+            Path(str(prefix) + "_iframe.html").write_text(
+                driver.page_source,
+                encoding="utf-8"
+            )
+
+            log("Iframe HTML saved.")
+
+    except Exception as error:
+        log(f"Iframe HTML capture failed: {error}")
+
+    finally:
+        try:
+            switch_to_outer_page(driver)
+        except WebDriverException:
+            pass
+
+    try:
+        information = {
             "timestamp": timestamp,
             "reason": reason,
             "configured_url": STREAMLIT_URL,
             "current_url": current_url(driver),
             "page_title": page_title(driver),
             "status": get_app_status(driver),
-            "visible_text": visible_text(driver)[:5000],
+            "outer_visible_text": visible_text(driver)[:5000],
         }
 
+        if switch_to_app_iframe(driver):
+            information["iframe_visible_text"] = (
+                visible_text(driver)[:5000]
+            )
+
         Path(str(prefix) + ".json").write_text(
-            json.dumps(info, indent=2),
+            json.dumps(
+                information,
+                indent=2
+            ),
             encoding="utf-8"
         )
 
         log("Diagnostic JSON saved.")
 
     except Exception as error:
-        log(f"JSON capture failed: {error}")
+        log(f"Diagnostic JSON failed: {error}")
+
+    finally:
+        try:
+            switch_to_outer_page(driver)
+        except WebDriverException:
+            pass
 
 
 # ============================================================
@@ -365,7 +486,6 @@ def wait_for_streamlit(driver):
     )
 
     while time.monotonic() < deadline:
-
         now = time.monotonic()
         elapsed = now - start
 
@@ -381,7 +501,10 @@ def wait_for_streamlit(driver):
             last_status = status
 
         if status == "ready":
-            log("SUCCESS: Streamlit dashboard content detected.")
+            log(
+                "SUCCESS: Streamlit dashboard detected "
+                "inside application iframe."
+            )
             return True
 
         if status == "sleeping":
@@ -389,8 +512,7 @@ def wait_for_streamlit(driver):
                 if click_wake_button(driver):
                     last_click = time.monotonic()
 
-        # Avoid interrupting authentication redirects.
-        # Do not refresh during initial session setup.
+        # Avoid premature refreshes during session setup.
         can_refresh = (
             elapsed >= INITIAL_NO_REFRESH_SECONDS
             and status not in ("authenticating", "sleeping")
@@ -399,14 +521,17 @@ def wait_for_streamlit(driver):
 
         if can_refresh:
             log(
-                "Application has not become ready. "
-                "Refreshing stalled page..."
+                "Streamlit has not become ready. "
+                "Refreshing page..."
             )
 
             try:
+                switch_to_outer_page(driver)
                 driver.refresh()
+
             except TimeoutException:
                 log("Refresh timed out.")
+
             except WebDriverException as error:
                 log(f"Refresh warning: {error}")
 
@@ -440,14 +565,13 @@ def wait_for_streamlit(driver):
 
 def keep_session_active(driver):
     log(
-        f"Keeping Streamlit session active for "
+        f"Keeping browser session active for "
         f"{ACTIVE_SECONDS} seconds..."
     )
 
     deadline = time.monotonic() + ACTIVE_SECONDS
 
     while time.monotonic() < deadline:
-
         status = get_app_status(driver)
 
         if status == "ready":
@@ -480,6 +604,7 @@ def keep_session_active(driver):
         f"ERROR: Final Streamlit status: "
         f"{final_status}"
     )
+
     return False
 
 
@@ -511,6 +636,7 @@ def main():
 
         try:
             driver.get(STREAMLIT_URL)
+
         except TimeoutException:
             log(
                 "Initial page load timed out. "
@@ -523,7 +649,7 @@ def main():
         if not click_wake_button(driver):
             log(
                 "No wake-up button initially detected. "
-                "Waiting for session initialization."
+                "Checking Streamlit iframe..."
             )
 
         if not wait_for_streamlit(driver):
